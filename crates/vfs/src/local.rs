@@ -220,7 +220,6 @@ fn percent_encode_path(path: &Path) -> String {
     encoded
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn absolute_path(path: &Path) -> PathBuf {
     if path.is_absolute() {
         return path.to_path_buf();

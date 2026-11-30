@@ -1048,7 +1048,7 @@ fn entry_line(entry: &Entry, width: usize, theme: &Theme, marked: bool) -> Line<
         .map(|ch| if ch.is_control() { ' ' } else { ch })
         .collect();
     let label = truncate_pad(
-        &format!("{}{}", sanitized_name, suffix),
+        &format!("{sanitized_name}{suffix}"),
         name_width,
         theme.ellipsis(),
     );
