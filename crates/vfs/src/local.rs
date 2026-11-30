@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+#[cfg(target_os = "linux")]
+use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
@@ -47,7 +49,7 @@ impl LocalFs {
 
         #[cfg(target_os = "macos")]
         {
-            return std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".Trash"));
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".Trash"))
         }
 
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -197,6 +199,7 @@ async fn path_available(path: &Path) -> Result<bool> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn percent_encode_path(path: &Path) -> String {
     #[cfg(unix)]
     let bytes: Vec<u8> = {
@@ -217,6 +220,7 @@ fn percent_encode_path(path: &Path) -> String {
     encoded
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn absolute_path(path: &Path) -> PathBuf {
     if path.is_absolute() {
         return path.to_path_buf();
@@ -247,6 +251,7 @@ fn truncate_name(name: &str) -> String {
     name.chars().take(MAX).collect()
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn move_into(source: &Path, destination: &Path, backend: &LocalFs) -> Result<()> {
     backend
         .rename(&VPath::new(source), &VPath::new(destination))
@@ -820,7 +825,7 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"keep me");
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn trash_paths_are_percent_encoded() {
         let path = std::path::Path::new("/tmp/a b#c.txt");

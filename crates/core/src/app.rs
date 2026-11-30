@@ -1318,10 +1318,10 @@ impl App {
         let Some(index) = self.state.tab_index(tab_id) else {
             return;
         };
-        if !self.state.tabs[index]
+        if self.state.tabs[index]
             .search
             .as_ref()
-            .is_some_and(|search| search.id == search_id)
+            .is_none_or(|search| search.id != search_id)
         {
             return;
         }
