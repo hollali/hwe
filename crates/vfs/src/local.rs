@@ -538,11 +538,8 @@ impl Vfs for LocalFs {
         }
 
         let mut stack = vec![(from_path.to_path_buf(), to_path.to_path_buf())];
-        let mut visited = HashSet::new();
+        let mut visited_dirs = HashSet::new();
         while let Some((src, dst)) = stack.pop() {
-            if !visited.insert(resolve_path(&src)) {
-                continue;
-            }
             let metadata = tokio::fs::symlink_metadata(&src)
                 .await
                 .map_err(|error| VfsError::from_io(error, &src))?;
@@ -550,6 +547,12 @@ impl Vfs for LocalFs {
             if metadata.file_type().is_symlink() {
                 copy_symlink(&src, &dst).await?;
             } else if metadata.is_dir() {
+                // Only real directories can recurse, so only they risk cycles.
+                // Tracking files or symlinks here would collapse distinct links
+                // that resolve to the same target and silently drop them.
+                if !visited_dirs.insert(resolve_path(&src)) {
+                    continue;
+                }
                 tokio::fs::create_dir_all(&dst)
                     .await
                     .map_err(|error| VfsError::from_io(error, &dst))?;
@@ -892,6 +895,41 @@ mod tests {
         assert!(outcome.is_ok(), "copy hung while copying into itself");
         assert!(outcome.unwrap().is_err(), "copy into itself should fail");
         assert_eq!(fs::read(real.join("data.txt")).unwrap(), b"data");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn copies_every_symlink_sharing_a_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir();
+        let source = dir.path().join("source");
+        let destination = dir.path().join("destination");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("target.txt"), b"data").unwrap();
+        symlink("target.txt", source.join("link-a")).unwrap();
+        symlink("target.txt", source.join("link-b")).unwrap();
+
+        LocalFs::new()
+            .copy(&VPath::new(&source), &VPath::new(&destination))
+            .await
+            .expect("copy");
+
+        assert_eq!(fs::read(destination.join("target.txt")).unwrap(), b"data");
+        for name in ["link-a", "link-b"] {
+            let link = destination.join(name);
+            assert!(
+                fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "{name} should have been copied as a symlink"
+            );
+            assert_eq!(
+                fs::read_link(&link).unwrap(),
+                std::path::Path::new("target.txt")
+            );
+        }
     }
 
     #[cfg(unix)]
