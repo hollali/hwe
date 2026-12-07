@@ -16,12 +16,25 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+      - name: Check mirror token
+        env:
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+        run: |
+          if [ -z "${GITLAB_TOKEN}" ]; then
+            echo "::error title=Missing GITLAB_TOKEN::Set the GITLAB_TOKEN repository secret to a GitLab token with the write_repository scope."
+            exit 1
+          fi
       - name: Push ref
         env:
           GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
           GIT_TERMINAL_PROMPT: "0"
         run: |
           set -euo pipefail
-          git remote add mirror "https://oauth2:${GITLAB_TOKEN}@gitlab.com/hollali/hwe.git"
+          remote="https://oauth2:${GITLAB_TOKEN}@gitlab.com/hollali/hwe.git"
+          if ! git ls-remote "$remote" >/dev/null 2>&1; then
+            echo "::error title=GitLab authentication failed::GITLAB_TOKEN was rejected. Check that it is valid, unexpired, has the write_repository scope, and belongs to a user with at least Developer access to hollali/hwe."
+            exit 1
+          fi
+          git remote add mirror "$remote"
           git push mirror "HEAD:${GITHUB_REF}"
           git push mirror --tags
