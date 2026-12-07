@@ -161,8 +161,12 @@ fn draw_body(
         return;
     }
 
+    let tab = state.tab();
+    let visible = tab.visible_entries(&state.settings);
+    let selected = visible.get(tab.cursor).copied();
+
     let framed = area.width >= 20 && area.height >= 6;
-    let (list_title, list_meta) = list_titles(state, theme, frame_index);
+    let (list_title, list_meta) = list_titles(state, &visible, theme, frame_index);
 
     if area.width < 76 {
         let inner = if framed {
@@ -170,11 +174,11 @@ fn draw_body(
         } else {
             area
         };
-        draw_list_content(frame, inner, state, scroll, theme, frame_index);
+        draw_list_content(frame, inner, state, &visible, scroll, theme, frame_index);
         return;
     }
 
-    let (preview_title, preview_meta) = preview_titles(state, theme);
+    let (preview_title, preview_meta) = preview_titles(state, selected, theme);
 
     if area.width >= 110 && state.parent.path.is_some() {
         let (parent_title, parent_meta) = parent_titles(state, theme);
@@ -212,8 +216,16 @@ fn draw_body(
         };
 
         draw_parent_content(frame, parent_inner, state, theme);
-        draw_list_content(frame, list_inner, state, scroll, theme, frame_index);
-        draw_preview_content(frame, preview_inner, state, theme, frame_index);
+        draw_list_content(
+            frame,
+            list_inner,
+            state,
+            &visible,
+            scroll,
+            theme,
+            frame_index,
+        );
+        draw_preview_content(frame, preview_inner, state, selected, theme, frame_index);
         return;
     }
 
@@ -247,8 +259,16 @@ fn draw_body(
         (chunks[0], chunks[2])
     };
 
-    draw_list_content(frame, list_inner, state, scroll, theme, frame_index);
-    draw_preview_content(frame, preview_inner, state, theme, frame_index);
+    draw_list_content(
+        frame,
+        list_inner,
+        state,
+        &visible,
+        scroll,
+        theme,
+        frame_index,
+    );
+    draw_preview_content(frame, preview_inner, state, selected, theme, frame_index);
 }
 
 fn draw_pane(
@@ -283,6 +303,7 @@ fn draw_pane(
 
 fn list_titles(
     state: &AppState,
+    visible: &[&Entry],
     theme: &Theme,
     frame_index: u64,
 ) -> (Line<'static>, Line<'static>) {
@@ -295,14 +316,14 @@ fn list_titles(
         let mut meta = if search.loading {
             format!("{} {} matches", spinner(theme, frame_index), search.matches)
         } else {
-            format!("{} results", tab.visible_entries(&state.settings).len())
+            format!("{} results", visible.len())
         };
         if let Some(error) = &search.error {
             meta.push_str(&format!(" error:{error}"));
         }
-        let marks = tab
-            .visible_entries(&state.settings)
+        let marks = visible
             .iter()
+            .copied()
             .filter(|entry| tab.is_marked(entry))
             .count();
         if marks > 0 {
@@ -321,16 +342,15 @@ fn list_titles(
         .unwrap_or_else(|| tab.path.display().to_string());
     let title = Line::from(Span::styled(format!(" {name} "), theme.path_style()));
 
-    let meta = if state.tab().loading {
+    let meta = if tab.loading {
         Line::from(Span::styled(
             format!("{} loading ", spinner(theme, frame_index)),
             theme.info_style(),
         ))
     } else {
-        let tab = state.tab();
-        let visible = tab.visible_entries(&state.settings).len();
-        let noun = if visible == 1 { "entry" } else { "entries" };
-        let mut meta = format!("{visible} {noun}");
+        let count = visible.len();
+        let noun = if count == 1 { "entry" } else { "entries" };
+        let mut meta = format!("{count} {noun}");
         if tab.filter.is_some() {
             meta.push_str(" [filtered]");
         }
@@ -346,9 +366,9 @@ fn list_titles(
         if state.settings.show_hidden {
             meta.push_str(" hidden");
         }
-        let marks = tab
-            .visible_entries(&state.settings)
+        let marks = visible
             .iter()
+            .copied()
             .filter(|entry| tab.is_marked(entry))
             .count();
         if marks > 0 {
@@ -424,8 +444,12 @@ fn draw_parent_content(frame: &mut Frame<'_>, area: Rect, state: &AppState, them
     frame.render_stateful_widget(list, area, &mut list_state);
 }
 
-fn preview_titles(state: &AppState, theme: &Theme) -> (Line<'static>, Line<'static>) {
-    let Some(entry) = state.selected() else {
+fn preview_titles(
+    state: &AppState,
+    selected: Option<&Entry>,
+    theme: &Theme,
+) -> (Line<'static>, Line<'static>) {
+    let Some(entry) = selected else {
         return (
             Line::from(Span::styled(" preview ", theme.meta_style())),
             Line::from(""),
@@ -475,6 +499,7 @@ fn draw_preview_content(
     frame: &mut Frame<'_>,
     area: Rect,
     state: &AppState,
+    selected: Option<&Entry>,
     theme: &Theme,
     frame_index: u64,
 ) {
@@ -482,7 +507,7 @@ fn draw_preview_content(
         return;
     }
 
-    if state.selected().is_none() {
+    let Some(selected) = selected else {
         let text = if state.tab().loading {
             format!("{} loading...", spinner(theme, frame_index))
         } else {
@@ -490,7 +515,7 @@ fn draw_preview_content(
         };
         centered(frame, area, text, theme.meta_style());
         return;
-    }
+    };
 
     match &state.preview.content {
         Preview::None => {
@@ -537,7 +562,7 @@ fn draw_preview_content(
                 let start = state.preview.scroll.min(lines.len().saturating_sub(rows));
                 let number_width = lines.len().max(1).to_string().len();
                 let show_numbers = lines.len() > 1 && area.width >= 30;
-                let syntax = state.selected().and_then(|entry| syntax_for(&entry.name));
+                let syntax = syntax_for(&selected.name);
 
                 let visible: Vec<Line<'static>> = lines
                     .iter()
@@ -828,6 +853,7 @@ fn draw_list_content(
     frame: &mut Frame<'_>,
     area: Rect,
     state: &AppState,
+    visible: &[&Entry],
     scroll: &mut usize,
     theme: &Theme,
     frame_index: u64,
@@ -838,7 +864,6 @@ fn draw_list_content(
 
     let tab = state.tab();
     let height = area.height as usize;
-    let visible = tab.visible_entries(&state.settings);
 
     if visible.is_empty() {
         let (title, message, style) = if let Some(error) = &tab.error {
@@ -882,6 +907,7 @@ fn draw_list_content(
     let content_width = list_area.width.saturating_sub(2) as usize;
     let items: Vec<ListItem<'_>> = visible[start..end]
         .iter()
+        .copied()
         .map(|entry| {
             let marked = tab.is_marked(entry);
             ListItem::new(entry_line(entry, content_width, theme, marked))

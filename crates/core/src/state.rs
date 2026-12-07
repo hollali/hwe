@@ -208,35 +208,36 @@ impl TabState {
         }
     }
 
-    pub fn visible_indices(&self, settings: &Settings) -> Vec<usize> {
+    pub fn visible_indices<'a>(
+        &'a self,
+        settings: &'a Settings,
+    ) -> impl Iterator<Item = usize> + 'a {
         let query = self.filter.as_ref().map(|query| query.to_ascii_lowercase());
         self.entries
             .iter()
             .enumerate()
-            .filter(|(_, entry)| {
+            .filter(move |(_, entry)| {
                 (settings.show_hidden || !entry.is_hidden)
                     && query
                         .as_ref()
                         .is_none_or(|query| entry.name.to_ascii_lowercase().contains(query))
             })
             .map(|(index, _)| index)
-            .collect()
     }
 
     pub fn visible_entries(&self, settings: &Settings) -> Vec<&Entry> {
         self.visible_indices(settings)
-            .into_iter()
             .filter_map(|index| self.entries.get(index))
             .collect()
     }
 
     pub fn selected(&self, settings: &Settings) -> Option<&Entry> {
-        let index = *self.visible_indices(settings).get(self.cursor)?;
+        let index = self.visible_indices(settings).nth(self.cursor)?;
         self.entries.get(index)
     }
 
     pub fn move_cursor(&mut self, delta: isize, settings: &Settings) -> bool {
-        let len = self.visible_indices(settings).len();
+        let len = self.visible_indices(settings).count();
         if len == 0 {
             return false;
         }
@@ -249,7 +250,7 @@ impl TabState {
     }
 
     pub fn jump_to(&mut self, index: usize, settings: &Settings) -> bool {
-        let len = self.visible_indices(settings).len();
+        let len = self.visible_indices(settings).count();
         if len == 0 {
             return false;
         }
@@ -265,33 +266,29 @@ impl TabState {
     }
 
     pub fn jump_bottom(&mut self, settings: &Settings) -> bool {
-        let last = self.visible_indices(settings).len().saturating_sub(1);
+        let last = self.visible_indices(settings).count().saturating_sub(1);
         self.jump_to(last, settings)
     }
 
     pub fn clamp_cursor(&mut self, settings: &Settings) {
-        let last = self.visible_indices(settings).len().saturating_sub(1);
+        let last = self.visible_indices(settings).count().saturating_sub(1);
         self.cursor = self.cursor.min(last);
     }
 
     pub fn cursor_for_name(&self, settings: &Settings, name: &str) -> Option<usize> {
-        self.visible_indices(settings)
-            .into_iter()
-            .position(|index| {
-                self.entries
-                    .get(index)
-                    .is_some_and(|entry| entry.name == name)
-            })
+        self.visible_indices(settings).position(|index| {
+            self.entries
+                .get(index)
+                .is_some_and(|entry| entry.name == name)
+        })
     }
 
     pub fn cursor_for_path(&self, settings: &Settings, path: &VPath) -> Option<usize> {
-        self.visible_indices(settings)
-            .into_iter()
-            .position(|index| {
-                self.entries
-                    .get(index)
-                    .is_some_and(|entry| &entry.path == path)
-            })
+        self.visible_indices(settings).position(|index| {
+            self.entries
+                .get(index)
+                .is_some_and(|entry| &entry.path == path)
+        })
     }
 
     pub fn is_marked(&self, entry: &Entry) -> bool {

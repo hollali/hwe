@@ -489,6 +489,38 @@ impl App {
         self.dirty = true;
     }
 
+    fn spawn_operation<F>(
+        &mut self,
+        pending_name: Option<String>,
+        operation: F,
+        success: &'static str,
+    ) where
+        F: std::future::Future<Output = std::result::Result<(), String>> + Send + 'static,
+    {
+        let (path, tab_id, load_id) = self.begin_operation();
+        self.pending_select = pending_name.map(|name| (tab_id, name));
+        let vfs = Arc::clone(&self.vfs);
+        let tx = self.dir_tx.clone();
+        let handle = tokio::spawn(async move {
+            match operation.await {
+                Ok(()) => {
+                    send_notice(&tx, tab_id, load_id, StatusLevel::Info, success).await;
+                    stream_dir(vfs, tx, path, tab_id, load_id).await;
+                }
+                Err(error) => {
+                    let _ = tx
+                        .send(DirUpdate::Failed {
+                            tab_id,
+                            load_id,
+                            error,
+                        })
+                        .await;
+                }
+            }
+        });
+        self.op_handles.push(handle);
+    }
+
     fn paste_clipboard(&mut self) {
         let Some(clipboard) = self.state.clipboard.clone() else {
             self.state
@@ -502,61 +534,21 @@ impl App {
         let clipboard_id = self.clipboard_id;
 
         let vfs = Arc::clone(&self.vfs);
-        let paths = clipboard.paths;
         let tx = self.dir_tx.clone();
         let handle = tokio::spawn(async move {
-            let mut failures = Vec::new();
-            let mut done = 0;
-            for source in &paths {
-                let Some(name) = source.file_name() else {
-                    failures.push(format!("{} has no file name", source.display()));
-                    continue;
-                };
-                let destination = destination_dir.join(name);
-                if *source == destination {
-                    continue;
-                }
-                if vfs.stat(&destination).await.is_ok() {
-                    failures.push(format!("{} already exists", destination.display()));
-                    continue;
-                }
-                let result = if cut {
-                    vfs.rename(source, &destination).await
-                } else {
-                    vfs.copy(source, &destination).await
-                };
-                match result {
-                    Ok(()) => done += 1,
-                    Err(error) => failures.push(format!("{}: {error}", source.display())),
-                }
-            }
-            let verb = if cut { "moved" } else { "copied" };
-            let (level, text) = if !failures.is_empty() {
-                (
-                    StatusLevel::Error,
-                    format!(
-                        "{verb} {done} of {} entries; {}",
-                        paths.len(),
-                        failures.join("; ")
-                    ),
-                )
-            } else if done == 0 {
-                (StatusLevel::Info, "nothing to paste".to_string())
-            } else {
-                (
-                    StatusLevel::Info,
-                    format!(
-                        "{verb} {done} {}",
-                        if done == 1 { "entry" } else { "entries" }
-                    ),
-                )
-            };
-            send_notice(&tx, tab_id, load_id, level, text).await;
+            let outcome = copy_paths(
+                Arc::clone(&vfs),
+                clipboard.paths,
+                destination_dir.clone(),
+                cut,
+            )
+            .await;
+            send_notice(&tx, tab_id, load_id, outcome.level, outcome.text).await;
             if cut {
                 let _ = tx
                     .send(DirUpdate::ClipboardFinished {
                         clipboard_id,
-                        success: done > 0 && failures.is_empty(),
+                        success: outcome.success,
                     })
                     .await;
             }
@@ -761,28 +753,19 @@ impl App {
                     }
                 };
                 let target = self.state.tab().path.join(&name);
-                let (path, tab_id, load_id) = self.begin_operation();
-                self.pending_select = target
+                let pending = target
                     .file_name()
-                    .map(|name| (tab_id, name.to_string_lossy().into_owned()));
-
+                    .map(|name| name.to_string_lossy().into_owned());
                 let vfs = Arc::clone(&self.vfs);
-                let tx = self.dir_tx.clone();
-                let handle = tokio::spawn(async move {
-                    if let Err(error) = vfs.create_dir(&target).await {
-                        let _ = tx
-                            .send(DirUpdate::Failed {
-                                tab_id,
-                                load_id,
-                                error: error.to_string(),
-                            })
-                            .await;
-                        return;
-                    }
-                    send_notice(&tx, tab_id, load_id, StatusLevel::Info, "directory created").await;
-                    stream_dir(vfs, tx, path, tab_id, load_id).await;
-                });
-                self.op_handles.push(handle);
+                self.spawn_operation(
+                    pending,
+                    async move {
+                        vfs.create_dir(&target)
+                            .await
+                            .map_err(|error| error.to_string())
+                    },
+                    "directory created",
+                );
             }
             PromptKind::Touch => {
                 let name = match validate_name(&prompt.input) {
@@ -794,28 +777,19 @@ impl App {
                     }
                 };
                 let target = self.state.tab().path.join(&name);
-                let (path, tab_id, load_id) = self.begin_operation();
-                self.pending_select = target
+                let pending = target
                     .file_name()
-                    .map(|name| (tab_id, name.to_string_lossy().into_owned()));
-
+                    .map(|name| name.to_string_lossy().into_owned());
                 let vfs = Arc::clone(&self.vfs);
-                let tx = self.dir_tx.clone();
-                let handle = tokio::spawn(async move {
-                    if let Err(error) = vfs.create_file(&target).await {
-                        let _ = tx
-                            .send(DirUpdate::Failed {
-                                tab_id,
-                                load_id,
-                                error: error.to_string(),
-                            })
-                            .await;
-                        return;
-                    }
-                    send_notice(&tx, tab_id, load_id, StatusLevel::Info, "file created").await;
-                    stream_dir(vfs, tx, path, tab_id, load_id).await;
-                });
-                self.op_handles.push(handle);
+                self.spawn_operation(
+                    pending,
+                    async move {
+                        vfs.create_file(&target)
+                            .await
+                            .map_err(|error| error.to_string())
+                    },
+                    "file created",
+                );
             }
             PromptKind::Rename { target } => {
                 let name = match validate_name(&prompt.input) {
@@ -830,38 +804,22 @@ impl App {
                     .parent()
                     .unwrap_or_else(|| target.clone())
                     .join(&name);
-                let (path, tab_id, load_id) = self.begin_operation();
-                self.pending_select = destination
+                let pending = destination
                     .file_name()
-                    .map(|name| (tab_id, name.to_string_lossy().into_owned()));
-
+                    .map(|name| name.to_string_lossy().into_owned());
                 let vfs = Arc::clone(&self.vfs);
-                let tx = self.dir_tx.clone();
-                let handle = tokio::spawn(async move {
-                    if destination != target && vfs.stat(&destination).await.is_ok() {
-                        let _ = tx
-                            .send(DirUpdate::Failed {
-                                tab_id,
-                                load_id,
-                                error: format!("{} already exists", destination.display()),
-                            })
-                            .await;
-                        return;
-                    }
-                    if let Err(error) = vfs.rename(&target, &destination).await {
-                        let _ = tx
-                            .send(DirUpdate::Failed {
-                                tab_id,
-                                load_id,
-                                error: error.to_string(),
-                            })
-                            .await;
-                        return;
-                    }
-                    send_notice(&tx, tab_id, load_id, StatusLevel::Info, "renamed").await;
-                    stream_dir(vfs, tx, path, tab_id, load_id).await;
-                });
-                self.op_handles.push(handle);
+                self.spawn_operation(
+                    pending,
+                    async move {
+                        if destination != target && vfs.stat(&destination).await.is_ok() {
+                            return Err(format!("{} already exists", destination.display()));
+                        }
+                        vfs.rename(&target, &destination)
+                            .await
+                            .map_err(|error| error.to_string())
+                    },
+                    "renamed",
+                );
             }
             PromptKind::Filter => {
                 self.state.tab_mut().filter = if prompt.input.trim().is_empty() {
@@ -879,31 +837,8 @@ impl App {
 
                     let vfs = Arc::clone(&self.vfs);
                     let tx = self.dir_tx.clone();
-                    let count = paths.len();
                     let handle = tokio::spawn(async move {
-                        let mut failures = Vec::new();
-                        for target in paths {
-                            if let Err(error) = vfs.remove(&target, mode).await {
-                                failures.push(format!("{}: {error}", target.display()));
-                            }
-                        }
-                        let text = if failures.is_empty() {
-                            format!(
-                                "deleted {count} {}",
-                                if count == 1 { "entry" } else { "entries" }
-                            )
-                        } else {
-                            format!(
-                                "deleted {} of {count} entries; {}",
-                                count - failures.len(),
-                                failures.join("; ")
-                            )
-                        };
-                        let level = if failures.is_empty() {
-                            StatusLevel::Info
-                        } else {
-                            StatusLevel::Error
-                        };
+                        let (level, text) = remove_paths(Arc::clone(&vfs), paths, mode).await;
                         send_notice(&tx, tab_id, load_id, level, text).await;
                         stream_dir(vfs, tx, path, tab_id, load_id).await;
                     });
@@ -1395,16 +1330,16 @@ impl App {
             return;
         }
 
-        let target = self.state.selected().map(|entry| entry.path.clone());
-        if target == self.state.preview.path {
+        let selected = self.state.selected();
+        if selected.is_none() {
+            self.invalidate_preview();
+            return;
+        }
+        if self.state.preview.path.as_ref() == selected.map(|entry| &entry.path) {
             return;
         }
 
-        let Some(entry) = self.state.selected().cloned() else {
-            self.invalidate_preview();
-            return;
-        };
-
+        let entry = selected.expect("selected entry").clone();
         self.start_preview(entry);
     }
 
@@ -1549,6 +1484,105 @@ impl App {
         self.state.preview.content = update.content;
         self.state.preview.scroll = 0;
         self.dirty = true;
+    }
+}
+
+struct CopyOutcome {
+    level: StatusLevel,
+    text: String,
+    success: bool,
+}
+
+async fn copy_paths(
+    vfs: Arc<dyn Vfs>,
+    paths: Vec<VPath>,
+    destination_dir: VPath,
+    cut: bool,
+) -> CopyOutcome {
+    let mut failures = Vec::new();
+    let mut done = 0;
+    for source in &paths {
+        let Some(name) = source.file_name() else {
+            failures.push(format!("{} has no file name", source.display()));
+            continue;
+        };
+        let destination = destination_dir.join(name);
+        if *source == destination {
+            continue;
+        }
+        if vfs.stat(&destination).await.is_ok() {
+            failures.push(format!("{} already exists", destination.display()));
+            continue;
+        }
+        let result = if cut {
+            vfs.rename(source, &destination).await
+        } else {
+            vfs.copy(source, &destination).await
+        };
+        match result {
+            Ok(()) => done += 1,
+            Err(error) => failures.push(format!("{}: {error}", source.display())),
+        }
+    }
+
+    let verb = if cut { "moved" } else { "copied" };
+    let success = done > 0 && failures.is_empty();
+    let (level, text) = if !failures.is_empty() {
+        (
+            StatusLevel::Error,
+            format!(
+                "{verb} {done} of {} entries; {}",
+                paths.len(),
+                failures.join("; ")
+            ),
+        )
+    } else if done == 0 {
+        (StatusLevel::Info, "nothing to paste".to_string())
+    } else {
+        (
+            StatusLevel::Info,
+            format!(
+                "{verb} {done} {}",
+                if done == 1 { "entry" } else { "entries" }
+            ),
+        )
+    };
+    CopyOutcome {
+        level,
+        text,
+        success,
+    }
+}
+
+async fn remove_paths(
+    vfs: Arc<dyn Vfs>,
+    paths: Vec<VPath>,
+    mode: RemoveMode,
+) -> (StatusLevel, String) {
+    let count = paths.len();
+    let mut failures = Vec::new();
+    for target in paths {
+        if let Err(error) = vfs.remove(&target, mode).await {
+            failures.push(format!("{}: {error}", target.display()));
+        }
+    }
+    if failures.is_empty() {
+        (
+            StatusLevel::Info,
+            format!(
+                "deleted {count} {}",
+                if count == 1 { "entry" } else { "entries" }
+            ),
+        )
+    } else {
+        (
+            StatusLevel::Error,
+            format!(
+                "deleted {} of {count} entries; {}",
+                count - failures.len(),
+                failures.join("; ")
+            ),
+        )
     }
 }
 
